@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+
+import torch
+
+from kvasir.engine.slot_cache import SlotKVCache
+from kvasir.model.llama import MiniLlama
+
+
+@dataclass
+class Request:
+    request_id: int
+    prompt_ids: list[int]
+    max_new_tokens: int
+    eos_token_id: int | None = None
+    output_ids: list[int] = field(default_factory=list)
+    slot: int | None = None
+    finished: bool = False
+
+
+class Scheduler:
+    def __init__(self, model: MiniLlama, num_slots: int, max_len: int):
+        param = next(model.parameters())
+        self.model = model
+        self.cache = SlotKVCache(model.cfg, num_slots, max_len, dtype=param.dtype, device=param.device)
+        self.waiting: deque[Request] = deque()
+        self.running: list[Request] = []
+        self.finished: dict[int, list[int]] = {}
+        self.next_id = 0
+
+    def add_request(self, prompt_ids: list[int], max_new_tokens: int, eos_token_id: int | None = None) -> int:
+        if len(prompt_ids) == 0:
+            raise ValueError("prompt must not be empty")
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be at least 1")
+        if len(prompt_ids) + max_new_tokens > self.cache.max_len:
+            raise ValueError("prompt and new tokens do not fit in the cache")
+        request = Request(self.next_id, list(prompt_ids), max_new_tokens, eos_token_id)
+        self.next_id += 1
+        self.waiting.append(request)
+        return request.request_id
+
+    def has_work(self) -> bool:
+        return bool(self.waiting or self.running)
+
+    def record_token(self, request: Request, token: int, emitted: list[tuple[int, int]]) -> None:
+        request.output_ids.append(token)
+        emitted.append((request.request_id, token))
+        hit_eos = request.eos_token_id is not None and token == request.eos_token_id
+        if hit_eos or len(request.output_ids) >= request.max_new_tokens:
+            request.finished = True
+            self.cache.release(request.slot)
+            self.finished[request.request_id] = request.output_ids
+
+    @torch.no_grad()
+    def decode_running(self, emitted: list[tuple[int, int]]) -> None:
+        input_ids = torch.tensor([[r.output_ids[-1]] for r in self.running])
+        slots = torch.tensor([r.slot for r in self.running])
+        positions = torch.tensor([[len(r.prompt_ids) + len(r.output_ids) - 1] for r in self.running])
+        logits = self.model.forward_slots(input_ids, self.cache, slots, positions)
+        tokens = logits[:, -1, :].argmax(dim=-1).tolist()
+        for request, token in zip(self.running, tokens):
+            self.record_token(request, token, emitted)
+        self.running = [r for r in self.running if not r.finished]
+
+    @torch.no_grad()
+    def prefill(self, request: Request, emitted: list[tuple[int, int]]) -> None:
+        request.slot = self.cache.allocate()
+        length = len(request.prompt_ids)
+        input_ids = torch.tensor([request.prompt_ids])
+        slots = torch.tensor([request.slot])
+        positions = torch.arange(length).unsqueeze(0)
+        logits = self.model.forward_slots(input_ids, self.cache, slots, positions)
+        self.record_token(request, int(logits[0, -1].argmax()), emitted)
+        if not request.finished:
+            self.running.append(request)
+
+    def step(self) -> list[tuple[int, int]]:
+        emitted: list[tuple[int, int]] = []
+        if self.running:
+            self.decode_running(emitted)
+        while self.waiting and self.cache.num_free > 0:
+            self.prefill(self.waiting.popleft(), emitted)
+        return emitted
+
+    def run_until_done(self) -> dict[int, list[int]]:
+        while self.has_work():
+            self.step()
+        return dict(self.finished)

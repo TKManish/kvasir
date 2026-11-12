@@ -51,6 +51,15 @@ class MiniLlama(nn.Module):
             return logits, hidden_states
         return logits
 
+    def forward_slots(self, input_ids: torch.Tensor, cache, slots: torch.Tensor, positions: torch.Tensor):
+        if int(positions.max()) >= self.cfg.max_position_embeddings:
+            raise ValueError("position exceeds max_position_embeddings")
+        view = cache.view(slots, positions)
+        x = self.model.embed_tokens(input_ids)
+        for layer_idx, layer in enumerate(self.model.layers):
+            x = layer(x, self.rope_cos, self.rope_sin, positions, view, layer_idx, 0)
+        return self.lm_head(self.model.norm(x))
+
     @classmethod
     def from_hf(cls, hf_model) -> "MiniLlama":
         model = cls(ModelConfig.from_hf(hf_model.config))

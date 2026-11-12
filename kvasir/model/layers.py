@@ -83,10 +83,9 @@ class Attention(nn.Module):
 
         total_len = k.shape[2]
         scores = q @ k.transpose(-1, -2) / math.sqrt(cfg.head_dim)
-        query_pos = start_pos + torch.arange(seq_len, device=x.device)
         key_pos = torch.arange(total_len, device=x.device)
-        mask = key_pos.unsqueeze(0) <= query_pos.unsqueeze(1)
-        scores = scores.masked_fill(~mask, float("-inf"))
+        mask = key_pos.view(1, 1, -1) <= positions.unsqueeze(-1)
+        scores = scores.masked_fill(~mask.unsqueeze(1), float("-inf"))
         weights = F.softmax(scores.float(), dim=-1).to(q.dtype)
 
         out = (weights @ v).transpose(1, 2).reshape(batch, seq_len, cfg.num_heads * cfg.head_dim)
