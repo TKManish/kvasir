@@ -4,7 +4,6 @@ from kvasir.model.llama import MiniLlama
 
 
 def test_test_setup_is_sensitive(hf_model, token_ids):
-    """Guard: if logits are nearly constant, matching HF would prove nothing."""
     with torch.no_grad():
         logits = hf_model(token_ids).logits
     assert logits.std() > 0.5
@@ -22,7 +21,6 @@ def test_logits_match_hf(hf_model, token_ids):
 
 
 def test_hidden_states_match_layer_by_layer(hf_model, token_ids):
-    """Tells you WHICH layer first diverges, which is what you need when debugging."""
     mine = MiniLlama.from_hf(hf_model)
     with torch.no_grad():
         expected = hf_model(token_ids, output_hidden_states=True).hidden_states

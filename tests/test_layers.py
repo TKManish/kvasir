@@ -35,8 +35,6 @@ def _cfg(hf_model):
     return ModelConfig.from_hf(hf_model.config)
 
 
-# ---- RoPE: properties that must hold no matter how you implement it ---------------------------
-
 D = 16
 
 
@@ -61,7 +59,6 @@ def test_rope_preserves_vector_norm():
 
 
 def test_rope_attention_score_depends_only_on_relative_distance():
-    """The whole point of RoPE: <rot(q, m), rot(k, n)> is a function of (m - n) only."""
     cos, sin, _ = _rope_inputs()
     q = torch.randn(1, 1, 1, D)
     k = torch.randn(1, 1, 1, D)

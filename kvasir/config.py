@@ -5,14 +5,12 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """The few numbers that define a Llama-style decoder-only transformer."""
-
     vocab_size: int
     hidden_size: int
     intermediate_size: int
     num_layers: int
     num_heads: int
-    num_kv_heads: int  # < num_heads means grouped-query attention (GQA)
+    num_kv_heads: int
     head_dim: int
     rms_norm_eps: float
     rope_theta: float
@@ -21,7 +19,6 @@ class ModelConfig:
 
     @classmethod
     def from_hf(cls, hf) -> "ModelConfig":
-        """Build from a transformers LlamaConfig (works for v4 and v5 field layouts)."""
         rope_theta = getattr(hf, "rope_theta", None)
         if rope_theta is None:
             rope_theta = hf.rope_parameters["rope_theta"]

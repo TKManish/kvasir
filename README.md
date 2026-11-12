@@ -1,57 +1,62 @@
 # kvasir
 
-A small LLM inference engine, built from scratch to understand how serving systems like vLLM work.
+A small LLM inference engine written from scratch in PyTorch, to understand what serving systems like vLLM do under the hood. The transformer is implemented by hand and checked against Hugging Face's `LlamaForCausalLM`; HF is only used as a reference and to load weights.
 
-## Phase 1 (you are here): the model forward pass
+## What works today
 
-Implement a Llama-style transformer in plain PyTorch ops (no `transformers` modules in the model
-itself; HF is used only as the reference in tests). Fill in every `raise NotImplementedError` in:
+| Part | Details |
+|---|---|
+| Model | Llama-style decoder: RMSNorm, RoPE, grouped-query attention, SwiGLU MLP. Logits and every hidden state match HF on a tiny random-weight model |
+| KV cache | Preallocated, stores K/V per KV head (not per query head), position-aware attention mask and RoPE for decode steps and chunked prefill |
+| Sampling | Greedy, temperature, top-k, top-p, seeded for reproducibility |
+| Generation | Prefill then one-token decode steps, EOS handling per row, with and without the cache |
+| int8 quantization | Weight-only, symmetric, one scale per output channel. Embeddings and `lm_head` stay in float by default |
+| Benchmark | Warmup, repeats, median and range, TTFT and decode tokens/sec reported separately, float32 vs int8, several batch sizes, hardware printed, CSV output |
 
-- `kvasir/model/layers.py`
-- `kvasir/model/llama.py` (`MiniLlama.forward`)
+## Planned
 
-### Setup
+- Continuous batching scheduler and a streaming HTTP server
+- Paged KV cache and prefix caching
+- Multi-LoRA serving
+- Speculative decoding
+
+## Setup
 
 ```
 pip install -r requirements.txt
 pytest -q
 ```
 
-At the start 9 tests fail with `NotImplementedError`. Goal: all 10 pass.
+## Benchmark
 
-### Suggested order (each step has a test that tells you if you got it right)
+```
+python -m kvasir.benchmark --preset small --prompt-len 128 --new-tokens 64 --batch-sizes 1,4 --repeats 5 --csv results.csv
+```
 
-| # | Implement | Test that checks it |
-|---|---|---|
-| 1 | `RMSNorm.forward` | `test_rmsnorm_matches_formula_and_hf` |
-| 2 | `MLP.forward` | `test_mlp_matches_hf` |
-| 3 | `precompute_rope`, `rotate_half`, `apply_rope` | the three `test_rope_*` tests |
-| 4 | `Attention.forward` | (only through the model tests below) |
-| 5 | `DecoderLayer.forward`, `MiniLlama.forward` | `test_logits_match_hf` |
-| 6 | debug with the layer-by-layer test | `test_hidden_states_match_layer_by_layer` |
+Presets are `tiny`, `small` and `base` (random weights, Llama architecture). To benchmark real weights, point `--hf-dir` at a local Hugging Face Llama-family checkpoint.
 
-`test_hidden_states_match_layer_by_layer` names the first hidden state that diverges from HF
-(0 = embeddings, 1 = after layer 1, ...). Use it to localise a bug instead of guessing.
+Notes on what is measured:
 
-### Before you code: be able to answer these
+- TTFT is the time for the prefill forward pass plus picking the first token. KV cache allocation is not included.
+- Decode tokens/sec is `batch * (new_tokens - 1) / decode_time`, so the token produced by prefill is not counted.
+- Prompts are random token ids, so this measures speed, not output quality.
 
-1. Why does RoPE make attention scores depend on the *relative* distance `m - n`, not on `m` and `n`?
-2. HF pairs dimension `i` with `i + D/2`. What would go wrong if you paired `i` with `i + 1`
-   while loading HF weights?
-3. With 4 query heads and 2 KV heads, which KV head does query head 3 use? What does GQA save
-   in a KV cache, and why does that matter for serving?
-4. Why is the causal mask applied *before* softmax and filled with `-inf`, not 0?
-5. Why does `apply_rope` take explicit `positions` instead of assuming `arange(T)`?
+## int8 notes
 
-### Roadmap
+Weights are stored as int8 with a float scale per output row and converted back to float at matmul time. That reduces memory but does not use int8 matrix-multiply kernels, so on CPU it is not expected to be faster than float32. The benchmark reports memory and speed side by side, and `kvasir.quant.metrics` compares logits and greedy outputs against the float model.
 
-1. Model forward pass (this phase)
-2. KV cache + sampling (greedy / temperature / top-k / top-p)
-3. Quantization + benchmarks
-4. Continuous batching scheduler + FastAPI streaming server
-5. Paged KV cache + prefix caching
-6. Multi-LoRA serving
-7. Speculative decoding (optional)
+## Results
 
-Rule for the README of the finished project: every number in it must be measured by you, with the
-hardware and settings stated.
+Measured numbers will be added here together with the hardware they were measured on.
+
+## Layout
+
+```
+kvasir/
+  config.py        model config, built from a HF config
+  model/           layers (RMSNorm, RoPE, attention, MLP) and the full model
+  engine/          kv_cache, sampling, generate
+  quant/           int8 weight quantization and quality metrics
+  benchmark.py     benchmark harness
+tests/             reference comparison against HF, cache, sampling, quantization, benchmark
+```

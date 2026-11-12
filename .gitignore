@@ -3,3 +3,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 .env
+*.bin
+*.safetensors
+*.pt
+results*.csv
