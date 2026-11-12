@@ -1,3 +1,6 @@
 torch
 transformers
 pytest
+fastapi
+uvicorn
+httpx

@@ -30,17 +30,39 @@ class Scheduler:
         self.finished: dict[int, list[int]] = {}
         self.next_id = 0
 
-    def add_request(self, prompt_ids: list[int], max_new_tokens: int, eos_token_id: int | None = None) -> int:
+    def check_request(self, prompt_ids: list[int], max_new_tokens: int, eos_token_id: int | None = None) -> None:
+        vocab_size = self.model.cfg.vocab_size
         if len(prompt_ids) == 0:
             raise ValueError("prompt must not be empty")
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be at least 1")
         if len(prompt_ids) + max_new_tokens > self.cache.max_len:
             raise ValueError("prompt and new tokens do not fit in the cache")
+        if min(prompt_ids) < 0 or max(prompt_ids) >= vocab_size:
+            raise ValueError(f"prompt token ids must be in [0, {vocab_size})")
+        if eos_token_id is not None and not 0 <= eos_token_id < vocab_size:
+            raise ValueError(f"eos_token_id must be in [0, {vocab_size})")
+
+    def add_request(self, prompt_ids: list[int], max_new_tokens: int, eos_token_id: int | None = None) -> int:
+        self.check_request(prompt_ids, max_new_tokens, eos_token_id)
         request = Request(self.next_id, list(prompt_ids), max_new_tokens, eos_token_id)
         self.next_id += 1
         self.waiting.append(request)
         return request.request_id
+
+    def cancel_request(self, request_id: int) -> bool:
+        for request in self.waiting:
+            if request.request_id == request_id:
+                self.waiting.remove(request)
+                request.finished = True
+                return True
+        for request in self.running:
+            if request.request_id == request_id:
+                self.running.remove(request)
+                request.finished = True
+                self.cache.release(request.slot)
+                return True
+        return False
 
     def has_work(self) -> bool:
         return bool(self.waiting or self.running)

@@ -219,3 +219,57 @@ def test_an_idle_scheduler_does_nothing(model):
     assert not scheduler.has_work()
     assert scheduler.step() == []
     assert scheduler.run_until_done() == {}
+
+
+def test_token_ids_outside_the_vocabulary_are_rejected(model):
+    scheduler = Scheduler(model, num_slots=1, max_len=64)
+    with pytest.raises(ValueError):
+        scheduler.add_request([1, 2, 128], 4)
+    with pytest.raises(ValueError):
+        scheduler.add_request([1, -1, 3], 4)
+    with pytest.raises(ValueError):
+        scheduler.add_request([1, 2, 3], 4, eos_token_id=128)
+    assert not scheduler.has_work()
+
+
+def test_cancelling_a_waiting_request_removes_it(model):
+    scheduler = Scheduler(model, num_slots=1, max_len=64)
+    kept = scheduler.add_request(make_prompt(100, 5), 4)
+    dropped = scheduler.add_request(make_prompt(101, 5), 4)
+    assert scheduler.cancel_request(dropped)
+    results = scheduler.run_until_done()
+    assert list(results) == [kept]
+
+
+def test_cancelling_a_running_request_frees_its_slot(model):
+    scheduler = Scheduler(model, num_slots=2, max_len=64)
+    keep_prompt = make_prompt(102, 5)
+    kept = scheduler.add_request(keep_prompt, 8)
+    dropped = scheduler.add_request(make_prompt(103, 5), 8)
+    scheduler.step()
+    scheduler.step()
+    assert scheduler.cancel_request(dropped)
+    assert scheduler.cache.num_free == 1
+    assert len(scheduler.running) == 1
+    results = scheduler.run_until_done()
+    assert results == {kept: reference(model, keep_prompt, 8)}
+    assert scheduler.cache.num_free == 2
+
+
+def test_cancelling_an_unknown_or_finished_request_returns_false(model):
+    scheduler = Scheduler(model, num_slots=1, max_len=64)
+    request_id = scheduler.add_request(make_prompt(104, 4), 2)
+    scheduler.run_until_done()
+    assert not scheduler.cancel_request(request_id)
+    assert not scheduler.cancel_request(999)
+
+
+def test_a_cancelled_slot_can_be_reused_with_clean_results(model):
+    scheduler = Scheduler(model, num_slots=1, max_len=64)
+    dropped = scheduler.add_request(make_prompt(105, 15), 20)
+    scheduler.step()
+    scheduler.step()
+    scheduler.cancel_request(dropped)
+    prompt = make_prompt(106, 4)
+    request_id = scheduler.add_request(prompt, 6)
+    assert scheduler.run_until_done()[request_id] == reference(model, prompt, 6)

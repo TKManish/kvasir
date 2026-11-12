@@ -11,11 +11,12 @@ A small LLM inference engine written from scratch in PyTorch, to understand what
 | Sampling | Greedy, temperature, top-k, top-p, seeded for reproducibility |
 | Generation | Prefill then one-token decode steps, EOS handling per row, with and without the cache |
 | int8 quantization | Weight-only, symmetric, one scale per output channel. Embeddings and `lm_head` stay in float by default |
+| Continuous batching | Fixed number of KV cache slots. Every step decodes all running requests in one batched forward pass, frees the slot of a finished request and fills free slots from the waiting queue. Requests can also be cancelled |
+| Streaming server | FastAPI app that streams tokens as server-sent events. One engine thread runs the scheduler, client disconnects free the request's slot |
 | Benchmark | Warmup, repeats, median and range, TTFT and decode tokens/sec reported separately, float32 vs int8, several batch sizes, hardware printed, CSV output |
 
 ## Planned
 
-- Continuous batching scheduler and a streaming HTTP server
 - Paged KV cache and prefix caching
 - Multi-LoRA serving
 - Speculative decoding
@@ -26,6 +27,19 @@ A small LLM inference engine written from scratch in PyTorch, to understand what
 pip install -r requirements.txt
 pytest -q
 ```
+
+## Server
+
+```
+python -m kvasir.server --preset small --num-slots 8 --max-len 512 --port 8000
+```
+
+```
+curl -N localhost:8000/generate -H 'content-type: application/json' \
+  -d '{"prompt_ids": [5, 17, 42, 8], "max_new_tokens": 20}'
+```
+
+The request takes token ids and the stream returns token ids, because the presets use random weights and there is no tokenizer. Send `"stream": false` to get all tokens in one JSON response. `GET /stats` shows running and waiting requests and free slots.
 
 ## Benchmark
 
@@ -77,8 +91,9 @@ These explanations follow from how the code works and were not confirmed with a 
 kvasir/
   config.py        model config, built from a HF config
   model/           layers (RMSNorm, RoPE, attention, MLP) and the full model
-  engine/          kv_cache, sampling, generate
+  engine/          kv_cache, slot_cache, sampling, generate, scheduler
+  server/          engine thread and FastAPI app
   quant/           int8 weight quantization and quality metrics
   benchmark.py     benchmark harness
-tests/             reference comparison against HF, cache, sampling, quantization, benchmark
+tests/             reference comparison against HF, cache, sampling, quantization, benchmark, scheduler, server
 ```
