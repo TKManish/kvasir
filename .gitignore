@@ -7,3 +7,4 @@ __pycache__/
 *.safetensors
 *.pt
 results*.csv
+loadtest*.csv
