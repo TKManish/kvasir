@@ -47,7 +47,29 @@ Weights are stored as int8 with a float scale per output row and converted back 
 
 ## Results
 
-Measured numbers will be added here together with the hardware they were measured on.
+Measured on an AMD Ryzen 5 5500U (6 torch threads), Python 3.12. Random-weight `small` preset (about 32M parameters), 128-token prompt, 64 new tokens, median of 10 runs after 2 warmup runs. Command: `python -m kvasir.benchmark --preset small --prompt-len 128 --new-tokens 64 --batch-sizes 1,4 --repeats 10`.
+
+| variant | batch | TTFT (ms) | decode (tok/s) | model (MB) | KV cache (MB) |
+|---|---|---|---|---|---|
+| float32 | 1 | 48.8 | 78.4 | 128.2 | 3.15 |
+| float32 | 4 | 148.9 | 247.2 | 128.2 | 12.58 |
+| int8 | 1 | 51.8 | 69.2 | 57.6 | 3.15 |
+| int8 | 4 | 179.9 | 215.1 | 57.6 | 12.58 |
+
+What the numbers show:
+
+- Decoding 4 sequences at once gave 3.2x the throughput of decoding 1 (78.4 to 247.2 tok/s), while each sequence ran about 21% slower (61.8 tok/s each).
+- Prefill gained much less from batching: about 1.3x more tokens per second at batch 4 than at batch 1.
+- int8 cut the model from 128.2 MB to 57.6 MB (2.2x). Embeddings and the output layer stay in float32.
+- int8 was not faster. In this run its decode speed was 12-13% below float32. In an earlier run with 5 repeats the difference was between +4% and -8%. The batch 4 int8 case varied the most between runs.
+
+Why this probably happens:
+
+- A decode step processes one token per sequence, so every weight matrix is read from memory to do very little arithmetic. That makes decode limited by memory bandwidth, not by compute. With 4 sequences the same weights are read once and used for 4 tokens, so the extra work is cheap and throughput goes up a lot.
+- Prefill already pushes 128 tokens through each weight matrix at once, so it is limited by compute. Batching adds no new reuse of the weights, which is why it only gained a little.
+- `QuantLinear.forward` converts the int8 weight back to float32 on every call before the matmul. That creates a full float32 copy of each weight on every layer and every step, then multiplies by the scale. The model is smaller in memory, but each step does extra memory traffic and the matmul itself still runs in float32. So int8 here saves memory, not time. Making it faster would need a real int8 kernel or fused dequantization.
+
+These explanations follow from how the code works and were not confirmed with a profiler. The numbers come from one laptop with random weights and random prompts, so they measure speed only, not output quality.
 
 ## Layout
 
