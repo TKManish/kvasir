@@ -22,11 +22,11 @@ def model(hf_model):
 
 
 @contextlib.contextmanager
-def running_server(model, num_slots=3, max_len=64):
+def running_server(model, num_slots=3, max_len=64, tokenizer=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    app = create_app(model, num_slots, max_len)
+    app = create_app(model, num_slots, max_len, tokenizer)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -193,3 +193,96 @@ def test_a_client_that_disconnects_frees_its_slot(model):
             assert httpx.get(f"{url}/stats").json()["running"] == 0
     finally:
         del model.forward_slots
+
+
+@pytest.fixture(scope="module")
+def text_server(model, tiny_tokenizer):
+    with running_server(model, tokenizer=tiny_tokenizer(127)) as running:
+        yield running
+
+
+def words(ids):
+    return " ".join(f"t{i:03d}" for i in ids)
+
+
+def test_a_text_prompt_gives_the_same_tokens_and_the_decoded_text(text_server, model, tiny_tokenizer):
+    ids = [5, 17, 42, 8]
+    response = httpx.post(
+        f"{text_server.url}/generate",
+        json={"prompt": words(ids), "max_new_tokens": 6, "stream": False, "eos_token_id": 126},
+        timeout=30,
+    )
+    body = response.json()
+    assert body["token_ids"] == reference(model, ids, 6)
+    assert body["text"] == tiny_tokenizer(127).decode(body["token_ids"], skip_special_tokens=True)
+
+
+def test_streamed_text_pieces_add_up_to_the_full_text(text_server, model, tiny_tokenizer):
+    ids = [9, 10, 11]
+    with httpx.stream(
+        "POST",
+        f"{text_server.url}/generate",
+        json={"prompt": words(ids), "max_new_tokens": 8, "eos_token_id": 126},
+        timeout=30,
+    ) as response:
+        events = read_events(response)
+    tokens = [e["token"] for e in events if "token" in e]
+    text = "".join(e.get("text", "") for e in events)
+    assert tokens == reference(model, ids, 8)
+    assert text == tiny_tokenizer(127).decode(tokens, skip_special_tokens=True)
+
+
+def test_the_tokenizer_eos_is_used_when_none_is_given(model, tiny_tokenizer):
+    prompt = make_prompt(8, 5)
+    full = reference(model, prompt, 10)
+    eos = full[2]
+    with running_server(model, tokenizer=tiny_tokenizer(eos)) as running:
+        response = httpx.post(
+            f"{running.url}/generate",
+            json={"prompt": words(prompt), "max_new_tokens": 10, "stream": False},
+            timeout=30,
+        )
+    assert response.json()["token_ids"] == full[: full.index(eos) + 1]
+
+
+def test_exactly_one_of_prompt_and_prompt_ids_is_required(text_server):
+    post = lambda body: httpx.post(f"{text_server.url}/generate", json=body, timeout=30)
+    assert post({"max_new_tokens": 4}).status_code == 400
+    assert post({"prompt": "w5", "prompt_ids": [5], "max_new_tokens": 4}).status_code == 400
+
+
+def test_a_text_prompt_is_refused_when_the_server_has_no_tokenizer(base_url):
+    response = httpx.post(f"{base_url}/generate", json={"prompt": "t005 t006", "max_new_tokens": 4}, timeout=30)
+    assert response.status_code == 400
+
+
+def test_sampling_options_work_and_a_seed_makes_them_repeatable(base_url, model):
+    prompt = make_prompt(9, 6)
+    body = {
+        "prompt_ids": prompt,
+        "max_new_tokens": 10,
+        "stream": False,
+        "temperature": 1.2,
+        "top_k": 30,
+        "top_p": 0.95,
+        "seed": 11,
+    }
+    first = httpx.post(f"{base_url}/generate", json=body, timeout=30).json()["token_ids"]
+    second = httpx.post(f"{base_url}/generate", json=body, timeout=30).json()["token_ids"]
+    other = httpx.post(f"{base_url}/generate", json={**body, "seed": 12}, timeout=30).json()["token_ids"]
+    generator = torch.Generator().manual_seed(11)
+    expected = generate(
+        model, torch.tensor([prompt]), 10, temperature=1.2, top_k=30, top_p=0.95, generator=generator
+    )[0, len(prompt):].tolist()
+    assert first == second == expected
+    assert other != first
+
+
+def test_bad_sampling_options_are_rejected(base_url):
+    post = lambda extra: httpx.post(
+        f"{base_url}/generate", json={"prompt_ids": [1, 2], "max_new_tokens": 4, **extra}, timeout=30
+    )
+    assert post({"temperature": -1}).status_code == 422
+    assert post({"top_k": 0}).status_code == 422
+    assert post({"top_p": 0}).status_code == 422
+    assert post({"top_p": 1.5}).status_code == 422

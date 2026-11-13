@@ -19,6 +19,11 @@ class ModelConfig:
 
     @classmethod
     def from_hf(cls, hf) -> "ModelConfig":
+        rope_params = getattr(hf, "rope_parameters", None) or getattr(hf, "rope_scaling", None)
+        if rope_params:
+            rope_type = rope_params.get("rope_type", rope_params.get("type"))
+            if rope_type not in (None, "default"):
+                raise ValueError(f"rope type {rope_type!r} is not supported, only plain rotary embeddings are")
         rope_theta = getattr(hf, "rope_theta", None)
         if rope_theta is None:
             rope_theta = hf.rope_parameters["rope_theta"]

@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from kvasir.model.llama import MiniLlama
@@ -50,3 +51,26 @@ def test_batching_does_not_mix_sequences(hf_model, token_ids):
         together = mine(token_ids)
         alone = mine(token_ids[1:2])
     assert torch.allclose(together[1:2], alone, atol=1e-5)
+
+
+def test_scaled_rope_configs_are_refused_instead_of_silently_misused():
+    from transformers import LlamaConfig
+
+    from kvasir.config import ModelConfig
+
+    scaled = LlamaConfig(
+        vocab_size=10,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=64,
+        rope_scaling={
+            "rope_type": "linear",
+            "factor": 2.0,
+            "rope_theta": 10000.0,
+        },
+    )
+    with pytest.raises(ValueError, match="rope"):
+        ModelConfig.from_hf(scaled)

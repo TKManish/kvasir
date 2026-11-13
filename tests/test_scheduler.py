@@ -273,3 +273,57 @@ def test_a_cancelled_slot_can_be_reused_with_clean_results(model):
     prompt = make_prompt(106, 4)
     request_id = scheduler.add_request(prompt, 6)
     assert scheduler.run_until_done()[request_id] == reference(model, prompt, 6)
+
+
+def sampled_reference(model, prompt, new_tokens, seed, **options):
+    generator = torch.Generator().manual_seed(seed)
+    out = generate(model, torch.tensor([prompt]), new_tokens, generator=generator, **options)
+    return out[0, len(prompt):].tolist()
+
+
+def test_a_seeded_sampled_request_matches_plain_sampled_generation(model):
+    prompt = make_prompt(110, 6)
+    options = dict(temperature=0.8, top_k=20, top_p=0.9)
+    scheduler = Scheduler(model, num_slots=2, max_len=64)
+    request_id = scheduler.add_request(prompt, 12, seed=7, **options)
+    result = scheduler.run_until_done()[request_id]
+    assert result == sampled_reference(model, prompt, 12, 7, **options)
+
+
+def test_the_same_seed_gives_the_same_output_whatever_else_is_running(model):
+    prompt = make_prompt(111, 6)
+    alone = Scheduler(model, num_slots=4, max_len=64)
+    alone_id = alone.add_request(prompt, 12, temperature=1.0, seed=3)
+    expected = alone.run_until_done()[alone_id]
+
+    busy = Scheduler(model, num_slots=4, max_len=64)
+    for i in range(3):
+        busy.add_request(make_prompt(112 + i, 5 + i), 9, temperature=1.0, seed=100 + i)
+    target = busy.add_request(prompt, 12, temperature=1.0, seed=3)
+    assert busy.run_until_done()[target] == expected
+
+
+def test_different_seeds_give_different_samples(model):
+    prompt = make_prompt(115, 6)
+    scheduler = Scheduler(model, num_slots=2, max_len=64)
+    first = scheduler.add_request(prompt, 12, temperature=1.5, seed=1)
+    second = scheduler.add_request(prompt, 12, temperature=1.5, seed=2)
+    results = scheduler.run_until_done()
+    assert results[first] != results[second]
+
+
+def test_greedy_and_sampled_requests_can_share_a_batch(model):
+    greedy_prompt = make_prompt(116, 6)
+    scheduler = Scheduler(model, num_slots=2, max_len=64)
+    greedy = scheduler.add_request(greedy_prompt, 8)
+    scheduler.add_request(make_prompt(117, 6), 8, temperature=1.0, seed=5)
+    assert scheduler.run_until_done()[greedy] == reference(model, greedy_prompt, 8)
+
+
+def test_invalid_sampling_settings_are_rejected(model):
+    scheduler = Scheduler(model, num_slots=1, max_len=64)
+    prompt = make_prompt(118, 4)
+    for options in (dict(temperature=-0.1), dict(top_k=0), dict(top_p=0.0), dict(top_p=1.5)):
+        with pytest.raises(ValueError):
+            scheduler.add_request(prompt, 4, **options)
+    assert not scheduler.has_work()

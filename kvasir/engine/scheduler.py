@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from kvasir.engine.sampling import sample_next_token
 from kvasir.engine.slot_cache import SlotKVCache
 from kvasir.model.llama import MiniLlama
 
@@ -15,6 +16,11 @@ class Request:
     prompt_ids: list[int]
     max_new_tokens: int
     eos_token_id: int | None = None
+    temperature: float = 0.0
+    top_k: int | None = None
+    top_p: float | None = None
+    seed: int | None = None
+    generator: torch.Generator | None = None
     output_ids: list[int] = field(default_factory=list)
     slot: int | None = None
     finished: bool = False
@@ -30,7 +36,15 @@ class Scheduler:
         self.finished: dict[int, list[int]] = {}
         self.next_id = 0
 
-    def check_request(self, prompt_ids: list[int], max_new_tokens: int, eos_token_id: int | None = None) -> None:
+    def check_request(
+        self,
+        prompt_ids: list[int],
+        max_new_tokens: int,
+        eos_token_id: int | None = None,
+        temperature: float = 0.0,
+        top_k: int | None = None,
+        top_p: float | None = None,
+    ) -> None:
         vocab_size = self.model.cfg.vocab_size
         if len(prompt_ids) == 0:
             raise ValueError("prompt must not be empty")
@@ -42,10 +56,27 @@ class Scheduler:
             raise ValueError(f"prompt token ids must be in [0, {vocab_size})")
         if eos_token_id is not None and not 0 <= eos_token_id < vocab_size:
             raise ValueError(f"eos_token_id must be in [0, {vocab_size})")
+        if temperature < 0:
+            raise ValueError("temperature must not be negative")
+        if top_k is not None and top_k < 1:
+            raise ValueError("top_k must be at least 1")
+        if top_p is not None and not 0 < top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
 
-    def add_request(self, prompt_ids: list[int], max_new_tokens: int, eos_token_id: int | None = None) -> int:
-        self.check_request(prompt_ids, max_new_tokens, eos_token_id)
-        request = Request(self.next_id, list(prompt_ids), max_new_tokens, eos_token_id)
+    def add_request(
+        self,
+        prompt_ids: list[int],
+        max_new_tokens: int,
+        eos_token_id: int | None = None,
+        temperature: float = 0.0,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        seed: int | None = None,
+    ) -> int:
+        self.check_request(prompt_ids, max_new_tokens, eos_token_id, temperature, top_k, top_p)
+        request = Request(
+            self.next_id, list(prompt_ids), max_new_tokens, eos_token_id, temperature, top_k, top_p, seed
+        )
         self.next_id += 1
         self.waiting.append(request)
         return request.request_id
@@ -76,15 +107,22 @@ class Scheduler:
             self.cache.release(request.slot)
             self.finished[request.request_id] = request.output_ids
 
+    def pick_token(self, request: Request, logits: torch.Tensor) -> int:
+        if request.temperature > 0 and request.seed is not None and request.generator is None:
+            request.generator = torch.Generator(device=logits.device).manual_seed(request.seed)
+        token = sample_next_token(
+            logits.unsqueeze(0), request.temperature, request.top_k, request.top_p, request.generator
+        )
+        return int(token[0])
+
     @torch.no_grad()
     def decode_running(self, emitted: list[tuple[int, int]]) -> None:
         input_ids = torch.tensor([[r.output_ids[-1]] for r in self.running])
         slots = torch.tensor([r.slot for r in self.running])
         positions = torch.tensor([[len(r.prompt_ids) + len(r.output_ids) - 1] for r in self.running])
         logits = self.model.forward_slots(input_ids, self.cache, slots, positions)
-        tokens = logits[:, -1, :].argmax(dim=-1).tolist()
-        for request, token in zip(self.running, tokens):
-            self.record_token(request, token, emitted)
+        for request, row in zip(self.running, logits[:, -1, :]):
+            self.record_token(request, self.pick_token(request, row), emitted)
         self.running = [r for r in self.running if not r.finished]
 
     @torch.no_grad()
@@ -95,7 +133,7 @@ class Scheduler:
         slots = torch.tensor([request.slot])
         positions = torch.arange(length).unsqueeze(0)
         logits = self.model.forward_slots(input_ids, self.cache, slots, positions)
-        self.record_token(request, int(logits[0, -1].argmax()), emitted)
+        self.record_token(request, self.pick_token(request, logits[0, -1]), emitted)
         if not request.finished:
             self.running.append(request)
 

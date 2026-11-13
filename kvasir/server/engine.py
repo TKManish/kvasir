@@ -36,9 +36,9 @@ class Engine:
         if self.thread is not None:
             self.thread.join()
 
-    def submit(self, prompt_ids: list[int], max_new_tokens: int, eos_token_id: int | None) -> Stream:
+    def submit(self, prompt_ids: list[int], max_new_tokens: int, eos_token_id: int | None, **sampling) -> Stream:
         stream = Stream(asyncio.get_running_loop())
-        self.inbox.put(("add", stream, prompt_ids, max_new_tokens, eos_token_id))
+        self.inbox.put(("add", stream, prompt_ids, max_new_tokens, eos_token_id, sampling))
         self.wake.set()
         return stream
 
@@ -61,9 +61,11 @@ class Engine:
             except queue.Empty:
                 return
             if command[0] == "add":
-                _, stream, prompt_ids, max_new_tokens, eos_token_id = command
+                _, stream, prompt_ids, max_new_tokens, eos_token_id, sampling = command
                 try:
-                    stream.request_id = self.scheduler.add_request(prompt_ids, max_new_tokens, eos_token_id)
+                    stream.request_id = self.scheduler.add_request(
+                        prompt_ids, max_new_tokens, eos_token_id, **sampling
+                    )
                 except ValueError as error:
                     stream.push(error)
                     continue

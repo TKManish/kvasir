@@ -12,6 +12,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m kvasir.server")
     parser.add_argument("--preset", choices=sorted(PRESETS), default="small")
     parser.add_argument("--hf-dir", default=None)
+    parser.add_argument("--tokenizer", default=None)
     parser.add_argument("--num-slots", type=int, default=8)
     parser.add_argument("--max-len", type=int, default=512)
     parser.add_argument("--host", default="127.0.0.1")
@@ -19,7 +20,13 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     model = build_model(args.preset, args.hf_dir)
-    app = create_app(model, args.num_slots, args.max_len)
+    tokenizer = None
+    tokenizer_dir = args.tokenizer or args.hf_dir
+    if tokenizer_dir:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
+    app = create_app(model, args.num_slots, args.max_len, tokenizer)
     uvicorn.run(app, host=args.host, port=args.port)
 
 

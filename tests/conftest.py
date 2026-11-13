@@ -31,3 +31,21 @@ def hf_model():
 def token_ids():
     g = torch.Generator().manual_seed(1)
     return torch.randint(0, 128, (2, 12), generator=g)
+
+
+def word(token_id):
+    return f"t{token_id:03d}"
+
+
+@pytest.fixture(scope="session")
+def tiny_tokenizer():
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    def build(eos_id=127):
+        vocab = {word(i): i for i in range(128)}
+        backend = Tokenizer(models.WordLevel(vocab, unk_token=word(0)))
+        backend.pre_tokenizer = pre_tokenizers.Whitespace()
+        return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token=word(0), eos_token=word(eos_id))
+
+    return build
