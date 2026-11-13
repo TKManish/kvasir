@@ -11,11 +11,12 @@ A small LLM inference engine written from scratch in PyTorch, to understand what
 | Sampling | Greedy, temperature, top-k, top-p, seeded for reproducibility |
 | Generation | Prefill then one-token decode steps, EOS handling per row, with and without the cache |
 | int8 quantization | Weight-only, symmetric, one scale per output channel. Embeddings and `lm_head` stay in float by default |
+| Continuous batching | Fixed number of KV cache slots. Every step decodes all running requests in one batched forward pass, frees the slot of a finished request and fills free slots from the waiting queue. Requests can also be cancelled |
+| Streaming server | FastAPI app that streams tokens as server-sent events. One engine thread runs the scheduler, client disconnects free the request's slot |
 | Benchmark | Warmup, repeats, median and range, TTFT and decode tokens/sec reported separately, float32 vs int8, several batch sizes, hardware printed, CSV output |
 
 ## Planned
 
-- Continuous batching scheduler and a streaming HTTP server
 - Paged KV cache and prefix caching
 - Multi-LoRA serving
 - Speculative decoding
@@ -26,6 +27,62 @@ A small LLM inference engine written from scratch in PyTorch, to understand what
 pip install -r requirements.txt
 pytest -q
 ```
+
+## Server
+
+```
+python -m kvasir.server --preset small --num-slots 8 --max-len 512 --port 8000
+```
+
+```
+curl -N localhost:8000/generate -H 'content-type: application/json' \
+  -d '{"prompt_ids": [5, 17, 42, 8], "max_new_tokens": 20}'
+```
+
+With the random-weight presets the server takes and returns token ids. With a real checkpoint it also takes text:
+
+```
+python -m kvasir.server --hf-dir /path/to/checkpoint --num-slots 4 --max-len 512
+```
+
+```
+curl -N localhost:8000/generate -H 'content-type: application/json' \
+  -d '{"prompt": "The capital of France is", "max_new_tokens": 30, "temperature": 0.7, "top_p": 0.9, "seed": 1}'
+```
+
+Send exactly one of `prompt` and `prompt_ids`. Each event has the token id and the new piece of text. Sampling is set per request with `temperature`, `top_k`, `top_p` and `seed`; a seeded request gives the same output no matter what else is running. Send `"stream": false` to get everything in one JSON response. `GET /stats` shows running and waiting requests and free slots.
+
+## Checking against real weights
+
+```
+python -m kvasir.verify --hf-dir /path/to/checkpoint --text-file some_text.txt
+```
+
+Loads a Hugging Face Llama-architecture checkpoint and compares kvasir with it: logits (relative error, top-1 agreement, KL), greedy generation against `generate` from Hugging Face, and perplexity on a text file, for float32 and then for int8. Checkpoints with scaled rotary embeddings (for example Llama 3.1 and later) are refused instead of giving wrong output.
+
+## Load test
+
+```
+python -m kvasir.loadtest --preset small --requests 32 --slots 8 --repeats 3 --csv loadtest.csv
+```
+
+Sends the same set of requests (random prompts of 16-64 tokens, 8-96 new tokens each, all arriving at once) through the scheduler in two ways. `continuous` refills a slot as soon as its request finishes. `static` takes a group of `slots` requests and runs it until every request in the group is done before starting the next group. It reports the number of scheduler steps (independent of hardware), total time, tokens per second, request latency and time to first token (mean and p95). This runs the scheduler in-process, so HTTP overhead is not included.
+
+Measured on an AMD Ryzen 5 5500U (6 torch threads), Python 3.12. Random-weight `small` preset, 32 requests, 8 slots, median of 5 runs. Command: `python -m kvasir.loadtest --preset small --requests 32 --slots 8 --repeats 5`.
+
+| mode | steps | total (s) | tokens/s | latency mean (s) | latency p95 (s) | TTFT mean (s) | TTFT p95 (s) |
+|---|---|---|---|---|---|---|---|
+| continuous | 240 | 7.28 | 229.4 | 4.30 | 7.20 | 2.68 | 6.04 |
+| static | 370 | 8.30 | 201.2 | 4.62 | 8.15 | 3.45 | 6.50 |
+
+What the numbers show:
+
+- Continuous batching needed 35% fewer scheduler steps (240 vs 370) but finished only 12% sooner (7.28 s vs 8.30 s), which is 14% more tokens per second.
+- Request latency improved by 7% on average and 12% at p95. Mean time to first token improved by 22%.
+- All 32 requests arrive at time zero, so time to first token mostly measures how long a request waits for a free slot, not how long prefill takes.
+- The step count falls much more than the time does because steps are not equal in cost: a step with fewer running requests is cheaper, and the static runs have many such steps at the end of each group.
+
+All requests have fixed output lengths and random prompts, from one laptop, so this compares scheduling policies and says nothing about output quality.
 
 ## Benchmark
 
@@ -77,8 +134,12 @@ These explanations follow from how the code works and were not confirmed with a 
 kvasir/
   config.py        model config, built from a HF config
   model/           layers (RMSNorm, RoPE, attention, MLP) and the full model
-  engine/          kv_cache, sampling, generate
+  engine/          kv_cache, slot_cache, sampling, generate, scheduler
+  server/          engine thread and FastAPI app
   quant/           int8 weight quantization and quality metrics
   benchmark.py     benchmark harness
-tests/             reference comparison against HF, cache, sampling, quantization, benchmark
+  verify.py        comparison with a real Hugging Face checkpoint
+  evaluate.py      perplexity
+  loadtest.py      continuous vs static batching load test
+tests/             reference comparison against HF, cache, sampling, quantization, benchmark, scheduler, server
 ```
