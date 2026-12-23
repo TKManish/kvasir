@@ -12,6 +12,7 @@ import torch
 import uvicorn
 
 from kvasir.engine.generate import generate
+from kvasir.engine.paged_scheduler import PagedScheduler
 from kvasir.model.llama import MiniLlama
 from kvasir.server.app import create_app
 
@@ -22,11 +23,11 @@ def model(hf_model):
 
 
 @contextlib.contextmanager
-def running_server(model, num_slots=3, max_len=64, tokenizer=None):
+def running_server(model, num_slots=3, max_len=64, tokenizer=None, scheduler=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    app = create_app(model, num_slots, max_len, tokenizer)
+    app = create_app(model, num_slots, max_len, tokenizer, scheduler)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -286,3 +287,51 @@ def test_bad_sampling_options_are_rejected(base_url):
     assert post({"top_k": 0}).status_code == 422
     assert post({"top_p": 0}).status_code == 422
     assert post({"top_p": 1.5}).status_code == 422
+
+
+def test_paged_server_gives_correct_output_and_reports_prefix_hits(model):
+    scheduler = PagedScheduler(model, 64, 4, 64, max_running=4)
+    shared = make_prompt(21, 12)
+    prompts = [shared + make_prompt(30 + i, 3) for i in range(4)]
+    with running_server(model, scheduler=scheduler) as running:
+        url = running.url
+        first = httpx.post(
+            f"{url}/generate", json={"prompt_ids": prompts[0], "max_new_tokens": 5, "stream": False}, timeout=60
+        )
+        assert first.json()["token_ids"] == reference(model, prompts[0], 5)
+
+        def call(prompt):
+            response = httpx.post(
+                f"{url}/generate", json={"prompt_ids": prompt, "max_new_tokens": 5, "stream": False}, timeout=60
+            )
+            return response.json()["token_ids"]
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(call, prompts[1:]))
+        for prompt, result in zip(prompts[1:], results):
+            assert result == reference(model, prompt, 5)
+        assert wait_for(lambda: httpx.get(f"{url}/stats").json()["free_blocks"] == 64)
+        stats = httpx.get(f"{url}/stats").json()
+        assert stats["cached_prompt_tokens"] >= 3 * 12
+
+
+def test_paged_server_frees_blocks_when_a_client_disconnects(model):
+    original = model.forward_slots
+
+    def slow(input_ids, cache, slots, positions):
+        time.sleep(0.1)
+        return original(input_ids, cache, slots, positions)
+
+    model.forward_slots = slow
+    scheduler = PagedScheduler(model, 32, 4, 64, max_running=2)
+    try:
+        with running_server(model, scheduler=scheduler) as running:
+            url = running.url
+            with httpx.stream(
+                "POST", f"{url}/generate", json={"prompt_ids": make_prompt(7, 5), "max_new_tokens": 40}, timeout=30
+            ) as response:
+                next(line for line in response.iter_lines() if line.startswith("data: "))
+                assert httpx.get(f"{url}/stats").json()["free_blocks"] < 32
+            assert wait_for(lambda: httpx.get(f"{url}/stats").json()["free_blocks"] == 32, timeout=1.5)
+    finally:
+        del model.forward_slots

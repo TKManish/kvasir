@@ -50,8 +50,9 @@ class TextDecoder:
         return piece
 
 
-def create_app(model: MiniLlama, num_slots: int, max_len: int, tokenizer=None) -> FastAPI:
-    scheduler = Scheduler(model, num_slots, max_len)
+def create_app(model: MiniLlama, num_slots: int, max_len: int, tokenizer=None, scheduler=None) -> FastAPI:
+    if scheduler is None:
+        scheduler = Scheduler(model, num_slots, max_len)
     engine = Engine(scheduler)
 
     @asynccontextmanager

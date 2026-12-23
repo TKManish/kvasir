@@ -47,12 +47,7 @@ class Engine:
         self.wake.set()
 
     def stats(self) -> dict[str, int]:
-        return {
-            "running": len(self.scheduler.running),
-            "waiting": len(self.scheduler.waiting),
-            "free_slots": self.scheduler.cache.num_free,
-            "num_slots": self.scheduler.cache.num_slots,
-        }
+        return self.scheduler.stats()
 
     def drain_inbox(self) -> None:
         while True:

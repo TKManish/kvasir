@@ -24,6 +24,8 @@ class Request:
     output_ids: list[int] = field(default_factory=list)
     slot: int | None = None
     finished: bool = False
+    cached: int = 0
+    prompt_hashes: list = field(default_factory=list)
 
 
 class Scheduler:
@@ -144,6 +146,14 @@ class Scheduler:
         while self.waiting and self.cache.num_free > 0:
             self.prefill(self.waiting.popleft(), emitted)
         return emitted
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "running": len(self.running),
+            "waiting": len(self.waiting),
+            "free_slots": self.cache.num_free,
+            "num_slots": self.cache.num_slots,
+        }
 
     def run_until_done(self) -> dict[int, list[int]]:
         while self.has_work():
